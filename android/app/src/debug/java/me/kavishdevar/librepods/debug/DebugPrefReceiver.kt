@@ -37,6 +37,12 @@ class DebugPrefReceiver : BroadcastReceiver() {
             return
         }
         val value = intent.getBooleanExtra("value", false)
+        if (intent.hasExtra("str")) {
+            val str = intent.getStringExtra("str")
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit { putString(key, str) }
+            Log.i("LibrePodsDebug", "local $key=$str")
+            return
+        }
         if (intent.getBooleanExtra("remote", false)) {
             val pref = XposedRemotePrefProvider.create()
             pref.putBoolean(key, value)
