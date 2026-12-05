@@ -42,6 +42,11 @@
 <!--        android:maxSdkVersion="30" />-->
     <uses-permission android:name="com.android.vending.BILLING" />
 
+    <queries>
+        <package android:name="com.google.android.bluetooth" />
+        <package android:name="com.android.bluetooth" />
+    </queries>
+
     <application
         android:name=".LibrePodsApplication"
         android:allowBackup="true"

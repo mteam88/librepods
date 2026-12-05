@@ -642,7 +642,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         }
         val audioManager = this@AirPodsService.getSystemService(AUDIO_SERVICE) as AudioManager
         MediaController.initialize(
-            audioManager, this@AirPodsService.getSharedPreferences(
+            applicationContext,
+            audioManager,
+            this@AirPodsService.getSharedPreferences(
                 "settings", MODE_PRIVATE
             )
         )
@@ -1055,7 +1057,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         otherDeviceName = senderName
                     )
                 }
-                MediaController.sendPause(force = true)
+                MediaController.onOwnershipLost()
             }
 
             override fun onShowNearbyUI(sender: String) {
@@ -2504,6 +2506,20 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return START_STICKY
     }
 
+    fun needsOwnershipTakeover(): Boolean {
+        if (disconnectedBecauseReversed) return false
+        if (BluetoothConnectionManager.aacpSocket?.isConnected != true) return false
+        if (!XposedRemotePrefProvider.create().getBoolean("vendor_id_hook", false)) return false
+        if (aacpManager.connectedDevices.none { it.mac != localMac }) return false
+        val owns = aacpManager.getControlCommandStatus(
+            AACPManager.Companion.ControlCommandIdentifiers.OWNS_CONNECTION
+        )?.value?.firstOrNull()?.toInt() == 1
+        val otherAudioActive = aacpManager.audioSource?.let {
+            it.mac != localMac && it.type != AACPManager.Companion.AudioSourceType.NONE
+        } == true
+        return !owns || otherAudioActive || otherDeviceTookOver
+    }
+
     @RequiresApi(Build.VERSION_CODES.R)
     @SuppressLint("MissingPermission", "HardwareIds")
     fun takeOver(
@@ -2579,8 +2595,10 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                 CoroutineScope(Dispatchers.IO).launch {
                     delay(500) // a2dp takes time, and so does taking control + AirPods pause it for no reason after connecting
                     if (takingOverFor == "music") {
-                        Log.d(TAG, "Resuming music after taking control")
-                        MediaController.sendPlay(replayWhenPaused = true)
+                        if (!MediaController.getMusicActive()) {
+                            Log.d(TAG, "Resuming music after taking control")
+                            MediaController.sendPlay(replayWhenPaused = true)
+                        }
                     } else if (startHeadTrackingAgain) {
                         Log.d(TAG, "Starting head tracking again after taking control")
                         Handler(Looper.getMainLooper()).postDelayed({
@@ -2588,7 +2606,7 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         }, 500)
                     }
                     delay(1000) // should ideally have a callback when it's taken over because for some reason android doesn't dispatch when it's paused
-                    if (takingOverFor == "music") {
+                    if (takingOverFor == "music" && !MediaController.getMusicActive()) {
                         Log.d(TAG, "resuming again just in case")
                         MediaController.sendPlay(force = true)
                     }
@@ -2716,10 +2734,14 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
                         otherDeviceTookOver = false
                     }
                     delay(400)
-                    Log.d(TAG, "Resuming music after disconnected takeover")
-                    MediaController.sendPlay(replayWhenPaused = true)
+                    if (!MediaController.getMusicActive()) {
+                        Log.d(TAG, "Resuming music after disconnected takeover")
+                        MediaController.sendPlay(replayWhenPaused = true)
+                    }
                     delay(1000)
-                    MediaController.sendPlay(force = true)
+                    if (!MediaController.getMusicActive()) {
+                        MediaController.sendPlay(force = true)
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error during disconnected takeover: ${e.message}", e)

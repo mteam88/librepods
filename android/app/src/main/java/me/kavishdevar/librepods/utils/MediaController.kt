@@ -20,6 +20,11 @@
 
 package me.kavishdevar.librepods.utils
 
+import android.app.Activity
+import android.app.BroadcastOptions
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
@@ -36,6 +41,8 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 object MediaController {
     private var initialVolume: Int? = null
     private lateinit var audioManager: AudioManager
+    private var appContext: Context? = null
+    private var bluetoothPackageName: String? = null
     var iPausedTheMedia = false
     var userPlayedTheMedia = false
     private lateinit var sharedPreferences: SharedPreferences
@@ -53,9 +60,12 @@ object MediaController {
     var pausedForOtherDevice = false
 
     private var lastSelfActionAt: Long = 0L
+    private var lastSelfActionWasPlay: Boolean = false
     private const val SELF_ACTION_IGNORE_MS = 800L
     private const val PLAYBACK_DEBOUNCE_MS = 300L
+    private const val TAKEOVER_COOLDOWN_MS = 4000L
     private var lastPlaybackCallbackAt: Long = 0L
+    private var lastTakeOverAttemptAt: Long = 0L
     private var lastKnownIsMusicActive: Boolean? = null
 
     private const val PAUSED_FOR_OTHER_DEVICE_CLEAR_MS = 500L
@@ -93,13 +103,17 @@ object MediaController {
     private var lastPlayWithReplay: Boolean = false
     private var lastPlayTime: Long = 0L
 
-    fun initialize(audioManager: AudioManager, sharedPreferences: SharedPreferences) {
+    fun initialize(context: Context, audioManager: AudioManager, sharedPreferences: SharedPreferences) {
+        if (appContext == null) {
+            appContext = context.applicationContext
+            bluetoothPackageName = resolveBluetoothPackageName(context.applicationContext)
+        }
         if (this::audioManager.isInitialized) {
             return
         }
         this.audioManager = audioManager
         this.sharedPreferences = sharedPreferences
-        Log.d("MediaController", "Initializing MediaController")
+        Log.d("MediaController", "Initializing MediaController (btPkg=$bluetoothPackageName)")
         relativeVolume = sharedPreferences.getBoolean("relative_conversation_awareness_volume", false)
         conversationAwarenessVolume = sharedPreferences.getInt("conversation_awareness_volume", (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) / 0.4).toInt())
         conversationAwarenessPauseMusic = sharedPreferences.getBoolean("conversation_awareness_pause_music", false)
@@ -193,7 +207,17 @@ object MediaController {
             handler.removeCallbacks(reevaluatePlaybackRunnable)
 
             if (now - lastSelfActionAt < SELF_ACTION_IGNORE_MS) {
-                Log.d("MediaController", "Ignoring playback callback because it's likely caused by our own action (${now - lastSelfActionAt}ms since last self-action)")
+                Log.d("MediaController", "Ignoring playback callback because it's likely caused by our own action (${now - lastSelfActionAt}ms since last self-action, wasPlay=$lastSelfActionWasPlay)")
+                // If we resumed playback (e.g. ear-detection auto-play) while another host owns
+                // the AirPods, still claim ownership instead of poisoning lastKnownIsMusicActive.
+                val service = ServiceManager.getService()
+                if (lastSelfActionWasPlay && isActive && !pausedForOtherDevice && !pausedWhileTakingOver && !recentlyLostOwnership &&
+                    service?.needsOwnershipTakeover() == true && now - lastTakeOverAttemptAt >= TAKEOVER_COOLDOWN_MS
+                ) {
+                    Log.d("MediaController", "Self-initiated play while other device owns AirPods; requesting takeOver")
+                    lastTakeOverAttemptAt = now
+                    service.takeOver("music")
+                }
                 // Don't record a stale true while a pause-for-other-device is still draining.
                 lastKnownIsMusicActive = if (pausedForOtherDevice) false else isActive
                 return
@@ -225,6 +249,7 @@ object MediaController {
                         pausedForOtherDevice = false
                         userPlayedTheMedia = true
                         if (!pausedWhileTakingOver) {
+                            lastTakeOverAttemptAt = now
                             ServiceManager.getService()?.takeOver("music")
                             tookOver = true
                         }
@@ -260,12 +285,16 @@ object MediaController {
                 }, 7)
             }
 
-            Log.d("MediaController", "pausedWhileTakingOver: $pausedWhileTakingOver")
+            val needsOwnership = ServiceManager.getService()?.needsOwnershipTakeover() == true
+            Log.d("MediaController", "pausedWhileTakingOver: $pausedWhileTakingOver, needsOwnership: $needsOwnership")
             var skippedForRecentLoss = false
             if (!pausedWhileTakingOver && isActive && hasNewMusicOrMovie) {
-                if (lastKnownIsMusicActive != true) {
+                val shouldTakeOver = lastKnownIsMusicActive != true ||
+                    (needsOwnership && now - lastTakeOverAttemptAt >= TAKEOVER_COOLDOWN_MS)
+                if (shouldTakeOver) {
                     if (!recentlyLostOwnership) {
-                        Log.d("MediaController", "Music/movie is active and not pausedWhileTakingOver; requesting takeOver")
+                        Log.d("MediaController", "Music/movie is active and needs takeover (lastKnown=$lastKnownIsMusicActive, needsOwnership=$needsOwnership); requesting takeOver")
+                        lastTakeOverAttemptAt = now
                         ServiceManager.getService()?.takeOver("music")
                     } else {
                         skippedForRecentLoss = true
@@ -294,40 +323,76 @@ object MediaController {
         }
     }
 
+    private fun resolveBluetoothPackageName(context: Context): String? {
+        val pm = context.packageManager
+        for (pkg in listOf("com.google.android.bluetooth", "com.android.bluetooth")) {
+            try {
+                pm.getPackageInfo(pkg, 0)
+                return pkg
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun dispatchMediaKeyLocally(keyCode: Int) {
+        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        lastSelfActionAt = SystemClock.uptimeMillis()
+    }
+
+    /**
+     * Routes media keys through LibrePods' hook in the persistent Bluetooth process (API 34+) so
+     * MediaSessionService grants [WIU] [FGS] to the resumed player instead of [FGS]-only, which
+     * Android 17 AudioHardening would otherwise silently mute (opControlAudio). Falls back to
+     * local dispatch if the Bluetooth hook did not handle the broadcast.
+     */
+    private fun dispatchMediaKey(keyCode: Int, isPlay: Boolean = false) {
+        lastSelfActionWasPlay = isPlay
+        lastSelfActionAt = SystemClock.uptimeMillis()
+        val ctx = appContext
+        val btPkg = bluetoothPackageName
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && ctx != null && btPkg != null) {
+            val intent = Intent(ACTION_DISPATCH_MEDIA_KEY)
+                .setPackage(btPkg)
+                .putExtra(EXTRA_MEDIA_KEY_CODE, keyCode)
+            val options = BroadcastOptions.makeBasic()
+                .setShareIdentityEnabled(true)
+                .toBundle()
+            ctx.sendOrderedBroadcast(
+                intent,
+                null,
+                options,
+                object : BroadcastReceiver() {
+                    override fun onReceive(context: Context?, resultIntent: Intent?) {
+                        if (resultCode != Activity.RESULT_OK) {
+                            Log.d("MediaController", "BT media key bridge did not handle keyCode=$keyCode (resultCode=$resultCode); falling back locally")
+                            dispatchMediaKeyLocally(keyCode)
+                        } else {
+                            lastSelfActionAt = SystemClock.uptimeMillis()
+                        }
+                    }
+                },
+                handler,
+                Activity.RESULT_CANCELED,
+                null,
+                null
+            )
+            return
+        }
+        dispatchMediaKeyLocally(keyCode)
+    }
+
     @Synchronized
     fun sendPreviousTrack() {
         Log.d("MediaController", "Sending previous track")
-        audioManager.dispatchMediaKeyEvent(
-            KeyEvent(
-                KeyEvent.ACTION_DOWN,
-                KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            )
-        )
-        audioManager.dispatchMediaKeyEvent(
-            KeyEvent(
-                KeyEvent.ACTION_UP,
-                KeyEvent.KEYCODE_MEDIA_PREVIOUS
-            )
-        )
-        lastSelfActionAt = SystemClock.uptimeMillis()
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
     }
 
     @Synchronized
     fun sendNextTrack() {
         Log.d("MediaController", "Sending next track")
-        audioManager.dispatchMediaKeyEvent(
-            KeyEvent(
-                KeyEvent.ACTION_DOWN,
-                KeyEvent.KEYCODE_MEDIA_NEXT
-            )
-        )
-        audioManager.dispatchMediaKeyEvent(
-            KeyEvent(
-                KeyEvent.ACTION_UP,
-                KeyEvent.KEYCODE_MEDIA_NEXT
-            )
-        )
-        lastSelfActionAt = SystemClock.uptimeMillis()
+        dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
     }
 
     @Synchronized
@@ -336,19 +401,7 @@ object MediaController {
         if ((audioManager.isMusicActive) && (!userPlayedTheMedia || force)) {
             iPausedTheMedia = if (force) audioManager.isMusicActive else true
             userPlayedTheMedia = false
-            audioManager.dispatchMediaKeyEvent(
-                KeyEvent(
-                    KeyEvent.ACTION_DOWN,
-                    KeyEvent.KEYCODE_MEDIA_PAUSE
-                )
-            )
-            audioManager.dispatchMediaKeyEvent(
-                KeyEvent(
-                    KeyEvent.ACTION_UP,
-                    KeyEvent.KEYCODE_MEDIA_PAUSE
-                )
-            )
-            lastSelfActionAt = SystemClock.uptimeMillis()
+            dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE, isPlay = false)
         }
     }
 
@@ -362,19 +415,7 @@ object MediaController {
         if (iPausedTheMedia || force) { // very creative, ik. thanks.
             Log.d("MediaController", "Sending play and setting userPlayedTheMedia to false")
             userPlayedTheMedia = false
-            audioManager.dispatchMediaKeyEvent(
-                KeyEvent(
-                    KeyEvent.ACTION_DOWN,
-                    KeyEvent.KEYCODE_MEDIA_PLAY
-                )
-            )
-            audioManager.dispatchMediaKeyEvent(
-                KeyEvent(
-                    KeyEvent.ACTION_UP,
-                    KeyEvent.KEYCODE_MEDIA_PLAY
-                )
-            )
-            lastSelfActionAt = SystemClock.uptimeMillis()
+            dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY, isPlay = true)
         }
         if (!audioManager.isMusicActive) {
             Log.d("MediaController", "Setting iPausedTheMedia to false")
