@@ -2506,6 +2506,9 @@ class AirPodsService : Service(), SharedPreferences.OnSharedPreferenceChangeList
         return START_STICKY
     }
 
+    fun shouldTakeOverForCall(): Boolean = config.takeoverWhenRingingCall && needsOwnershipTakeover() &&
+        bleManager.getMostRecentStatus()?.let { it.isLeftInEar || it.isRightInEar } == true
+
     fun needsOwnershipTakeover(): Boolean {
         if (disconnectedBecauseReversed) return false
         if (BluetoothConnectionManager.aacpSocket?.isConnected != true) return false

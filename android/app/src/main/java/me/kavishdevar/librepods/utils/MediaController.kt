@@ -135,6 +135,18 @@ object MediaController {
         sharedPreferences.registerOnSharedPreferenceChangeListener(preferenceChangeListener)
 
         audioManager.registerAudioPlaybackCallback(cb, null)
+        audioManager.addOnModeChangedListener(context.mainExecutor) { onCallStateMayHaveChanged() }
+    }
+
+    /** Carrier calls and calls in apps like Instagram or WhatsApp, which TelephonyManager never reports. */
+    val isInCall: Boolean
+        get() = this::audioManager.isInitialized &&
+            audioManager.mode.let { it == AudioManager.MODE_IN_CALL || it == AudioManager.MODE_IN_COMMUNICATION }
+
+    private fun onCallStateMayHaveChanged() {
+        reportStreamingState()
+        val service = ServiceManager.getService() ?: return
+        if (isInCall && service.shouldTakeOverForCall()) service.takeOver("call")
     }
 
     /**
@@ -161,7 +173,7 @@ object MediaController {
             handler.removeCallbacks(reportStreamingRunnable)
             handler.postDelayed(reportStreamingRunnable, REPORT_STREAMING_DELAY_MS)
         }
-        if (!force && streaming == service.aacpManager.lastSentStreamingState) return
+        if (!force && service.aacpManager.audioCategory(streaming) == service.aacpManager.lastSentCategory) return
         service.aacpManager.sendMediaInformataion(localMac, streaming)
     }
 

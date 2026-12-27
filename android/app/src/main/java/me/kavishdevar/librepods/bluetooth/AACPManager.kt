@@ -23,6 +23,7 @@ package me.kavishdevar.librepods.bluetooth
 import android.util.Log
 import me.kavishdevar.librepods.data.Capability
 import me.kavishdevar.librepods.data.CustomEq
+import me.kavishdevar.librepods.utils.MediaController
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -824,7 +825,7 @@ class AACPManager {
     fun createMediaInformationNewDevicePacket(
         selfMacAddress: String,
         targetMacAddress: String
-    ): ByteArray = createMediaInformationPacket(selfMacAddress, targetMacAddress, streamingState = false)
+    ): ByteArray = createMediaInformationPacket(selfMacAddress, targetMacAddress, audioCategory(streamingState = false))
 
     fun sendHijackRequest(selfMacAddress: String): Boolean {
         if (selfMacAddress.length != 17 || !selfMacAddress.matches(Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}"))) {
@@ -859,7 +860,8 @@ class AACPManager {
         buffer.put("Hijackv2".toByteArray())
         buffer.put(0x51)
         buffer.put("audioRoutingScore".toByteArray())
-        buffer.put(byteArrayOf(0x31, 0x2D, 0x01, 0x5F))
+        buffer.put(opack(audioCategory(streamingState = true)))
+        buffer.put(0x5F)
         buffer.put("audioRoutingSetOwnershipToFalse".toByteArray())
         buffer.put(0x01)
         buffer.put(0x4B)
@@ -881,17 +883,29 @@ class AACPManager {
             Log.w(TAG, "Cannot send Media Information packet: No connected device found")
             return false
         }
-        Log.d(TAG, "Sending Media Information packet to $targetMac, streaming: $streamingState")
+        val category = audioCategory(streamingState)
+        Log.d(TAG, "Sending Media Information packet to $targetMac, category: $category")
         return sendDataPacket(
             createMediaInformationPacket(
-                selfMacAddress, targetMac, streamingState
+                selfMacAddress, targetMac, category
             )
-        ).also { if (it) lastSentStreamingState = streamingState }
+        ).also { if (it) lastSentCategory = category }
     }
 
-    /** What the other connected device was last told about our playback, if anything. */
-    var lastSentStreamingState: Boolean? = null
+    /** The audio category the other connected device was last told, if any. */
+    var lastSentCategory: Int? = null
         private set
+
+    /**
+     * macOS reports 100 when idle, 201 for system sounds, 301 for media and 501 for a call, and
+     * will not take the AirPods from a device reporting a higher category than its own. A call is
+     * not music to Android, so without its own category any sound on the Mac would end it.
+     */
+    fun audioCategory(streamingState: Boolean): Int = when {
+        MediaController.isInCall -> 501
+        streamingState -> 301
+        else -> 100
+    }
 
     /**
      * The audio state the other connected device arbitrates against. macOS drops a message it
@@ -900,19 +914,17 @@ class AACPManager {
      * what macOS itself sends, keys included.
      */
     fun createMediaInformationPacket(
-        selfMacAddress: String, targetMacAddress: String, streamingState: Boolean = true
+        selfMacAddress: String, targetMacAddress: String, category: Int
     ): ByteArray = createRelayPacket(
         targetMacAddress, linkedMapOf(
             // hardcoding the package name for now, aforementioned reason
-            "playingApp" to if (streamingState) "com.google.ios.youtube" else "NA",
-            "hostStreamingState" to if (streamingState) "YES" else "NO",
+            "playingApp" to if (category > 100) "com.google.ios.youtube" else "NA",
+            "hostStreamingState" to if (category > 100) "YES" else "NO",
             "btAddress" to selfMacAddress,
             // if set to iPad, shows "Moved to iPad", but most likely we're running on a phone.
             // setting to anything else of the same length will show iPhone instead.
             "btName" to "Android",
-            // macOS reports 100 when idle, 201 for system sounds and 301 for media, and will not
-            // take the AirPods from a device reporting a higher category than its own
-            "otherDeviceAudioCategory" to if (streamingState) 301 else 100
+            "otherDeviceAudioCategory" to category
         )
     )
 
@@ -1268,7 +1280,7 @@ class AACPManager {
         controlCommandStatusList.clear()
         controlCommandListeners.clear()
         owns = false
-        lastSentStreamingState = null
+        lastSentCategory = null
         oldConnectedDevices = listOf()
         connectedDevices = listOf()
         audioSource = null
